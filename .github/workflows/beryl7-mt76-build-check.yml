@@ -1,0 +1,72 @@
+name: Beryl 7 mt76 build check
+
+on:
+  push:
+    branches: [beryl7-mt76-build-check]
+
+permissions:
+  contents: read
+
+jobs:
+  filogic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SNAPSHOT: https://downloads.openwrt.org/snapshots/targets/mediatek/filogic
+      SDK: openwrt-sdk-mediatek-filogic_gcc-15.3.0_musl.Linux-x86_64.tar.zst
+      IMAGE_BUILDER: openwrt-imagebuilder-mediatek-filogic.Linux-x86_64.tar.zst
+      PROFILE: glinet_gl-mt3600be
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install OpenWrt build prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y build-essential file gawk gettext libelf-dev \
+            libncurses-dev libssl-dev python3 rsync unzip zstd
+      - name: Fetch and verify snapshot tooling
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lab/sdk" "$RUNNER_TEMP/lab/ib" "$GITHUB_WORKSPACE/lab-artifacts"
+          cd "$RUNNER_TEMP/lab"
+          curl --fail --silent --show-error --location --retry 3 "$SNAPSHOT/$SDK" -o "$SDK"
+          curl --fail --silent --show-error --location --retry 3 "$SNAPSHOT/$IMAGE_BUILDER" -o "$IMAGE_BUILDER"
+          printf '%s  %s\n' \
+            1d9a3b371f5afce15c4d597a3b6cd7e9a78801d08d2ef1ae500d49ac6765bcc2 "$SDK" \
+            da034ae089430268cd4d36c62a6634a9c5965309888ecde2ae93abc7acf48543 "$IMAGE_BUILDER" |
+            sha256sum --check
+          tar --zstd -xf "$SDK" -C sdk --strip-components=1
+          tar --zstd -xf "$IMAGE_BUILDER" -C ib --strip-components=1
+      - name: Build the patched Wi-Fi packages
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lab/sdk"
+          printf 'src-link --root=package base %s\n' "$GITHUB_WORKSPACE" > feeds.conf
+          ./scripts/feeds update base
+          ./scripts/feeds install -p base kmod-mt7996e kmod-mt7990-firmware
+          printf '%s\n' CONFIG_PACKAGE_kmod-mt7996e=m CONFIG_PACKAGE_kmod-mt7990-firmware=m >> .config
+          make defconfig
+          grep '^CONFIG_PACKAGE_kmod-mt7996e=m$' .config
+          make -j2 V=s package/feeds/base/mt76/compile 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/mt76-build.log"
+          find bin -type f -name 'kmod-mt*.apk' -exec cp -v '{}' "$GITHUB_WORKSPACE/lab-artifacts/" \;
+          find "$GITHUB_WORKSPACE/lab-artifacts" -name 'kmod-mt7996e-*.apk' | grep -q .
+          find "$GITHUB_WORKSPACE/lab-artifacts" -name 'kmod-mt7990-firmware-*.apk' | grep -q .
+      - name: Assemble and verify the Beryl 7 lab image
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lab/ib"
+          cp "$GITHUB_WORKSPACE"/lab-artifacts/kmod-mt*.apk packages/
+          make image PROFILE="$PROFILE" EXTRA_IMAGE_NAME=mt76-parity 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/image-build.log"
+          manifest=$(find bin -type f -name "*$PROFILE*.manifest" -print -quit)
+          test -n "$manifest"
+          grep -E '^kmod-mt7996e.*10be1829' "$manifest"
+          grep -E '^kmod-mt7990-firmware.*10be1829' "$manifest"
+          find bin -type f \( -name "*$PROFILE*.bin" -o -name "*$PROFILE*.manifest" \) \
+            -exec cp -v '{}' "$GITHUB_WORKSPACE/lab-artifacts/" \;
+          cd "$GITHUB_WORKSPACE/lab-artifacts"
+          sha256sum -- *.apk *.bin *.manifest > SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: beryl7-mt76-lab
+          path: lab-artifacts/
+          retention-days: 7
