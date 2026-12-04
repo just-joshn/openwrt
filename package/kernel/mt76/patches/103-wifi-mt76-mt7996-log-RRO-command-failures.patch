@@ -1,12 +1,13 @@
 Subject: [PATCH] wifi: mt76: mt7996: log RRO command failures
 
-Log a nonzero synchronous RRO command result (negative transport error
-or positive firmware status) with its tag, and return it unchanged.
+Log a failed synchronous RRO configuration request with its tag.
+The MCU layer reports the command and firmware status but cannot
+identify the specific RRO operation.
 ---
 diff --git a/mt7996/mcu.c b/mt7996/mcu.c
 --- a/mt7996/mcu.c
 +++ b/mt7996/mcu.c
-@@ -5891,6 +5891,8 @@
+@@ -6084,6 +6084,8 @@
  
  int mt7996_mcu_set_rro(struct mt7996_dev *dev, u16 tag, u16 val)
  {
@@ -15,7 +16,7 @@ diff --git a/mt7996/mcu.c b/mt7996/mcu.c
  	struct {
  		u8 __rsv1[4];
  		__le16 tag;
-@@ -5938,8 +5940,13 @@
+@@ -6131,8 +6133,13 @@
  		return -EINVAL;
  	}
  
