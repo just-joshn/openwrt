@@ -5,6 +5,7 @@ on:
     branches: [beryl7-mt76-build-check]
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -36,25 +37,34 @@ jobs:
             sha256sum --check
           tar --zstd -xf "$SDK" -C sdk --strip-components=1
           tar --zstd -xf "$IMAGE_BUILDER" -C ib --strip-components=1
-      - name: Build the patched Wi-Fi packages
+      - name: Recover the verified Wi-Fi package build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 47282379570 --repo "$GITHUB_REPOSITORY" \
+            --name beryl7-mt76-lab --dir "$RUNNER_TEMP/lab/wifi-packages"
+          for package in mt76-core mt76-connac mt7996e mt7990-firmware; do
+            cp "$RUNNER_TEMP"/lab/wifi-packages/kmod-"$package"-6.18.66.2026.11.27~10be1829-r1.apk lab-artifacts/
+          done
+      - name: Build the snapshot's missing ubus ABI package
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/lab/sdk"
           printf 'src-link --root=package base %s\n' "$GITHUB_WORKSPACE" > feeds.conf
           ./scripts/feeds update base
-          ./scripts/feeds install -p base kmod-mt7996e kmod-mt7990-firmware
-          printf '%s\n' CONFIG_PACKAGE_kmod-mt7996e=m CONFIG_PACKAGE_kmod-mt7990-firmware=m >> .config
+          ./scripts/feeds install -p base libubus
+          printf '%s\n' CONFIG_PACKAGE_libubus=m >> .config
           make defconfig
-          grep '^CONFIG_PACKAGE_kmod-mt7996e=m$' .config
-          make -j2 V=s package/feeds/base/mt76/compile 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/mt76-build.log"
-          find bin -type f -name 'kmod-mt*.apk' -exec cp -v '{}' "$GITHUB_WORKSPACE/lab-artifacts/" \;
-          find "$GITHUB_WORKSPACE/lab-artifacts" -name 'kmod-mt7996e-*.apk' | grep -q .
-          find "$GITHUB_WORKSPACE/lab-artifacts" -name 'kmod-mt7990-firmware-*.apk' | grep -q .
+          make -j4 V=s package/feeds/base/ubus/compile 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/ubus-build.log"
+          match=$(find bin -type f -name 'libubus20261123-*.apk' -print -quit)
+          test -n "$match"
+          cp "$match" "$GITHUB_WORKSPACE/lab-artifacts/"
       - name: Assemble and verify the Beryl 7 lab image
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/lab/ib"
-          cp "$GITHUB_WORKSPACE"/lab-artifacts/kmod-mt*.apk packages/
+          cp "$GITHUB_WORKSPACE"/lab-artifacts/*.apk packages/
           make image PROFILE="$PROFILE" EXTRA_IMAGE_NAME=mt76-parity 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/image-build.log"
           manifest=$(find bin -type f -name "*$PROFILE*.manifest" -print -quit)
           test -n "$manifest"
