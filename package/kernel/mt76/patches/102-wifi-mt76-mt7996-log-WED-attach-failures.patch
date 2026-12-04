@@ -1,0 +1,29 @@
+Subject: [PATCH] wifi: mt76: mt7996: log WED attach failures
+
+Warn on the PCI function when mtk_wed_device_attach() fails, then keep
+the non-WED fallback by still returning 0.
+---
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -486,6 +486,7 @@
+ 	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+ 	struct pci_dev *pci_dev = pdev_ptr;
+ 	u32 hif1_ofs;
++	int ret;
+ 
+ 	if (!wed_enable)
+ 		return 0;
+@@ -619,8 +620,11 @@
+ 		wed->wlan.reset_complete = mt76_wed_reset_complete;
+ 	}
+ 
+-	if (mtk_wed_device_attach(wed))
++	ret = mtk_wed_device_attach(wed);
++	if (ret) {
++		dev_warn(&pci_dev->dev, "WED attach failed: %d\n", ret);
+ 		return 0;
++	}
+ 
+ 	if (!hif2) {
+ 		dev->mt76.hwrro_mode = is_mt7996(&dev->mt76) ? MT76_HWRRO_V3
