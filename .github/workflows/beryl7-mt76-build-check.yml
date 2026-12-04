@@ -9,74 +9,100 @@ permissions:
   contents: read
 
 jobs:
-  filogic:
+  wed-ab:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 25
     env:
       SNAPSHOT: https://downloads.openwrt.org/snapshots/targets/mediatek/filogic
-      SDK: openwrt-sdk-mediatek-filogic_gcc-15.3.0_musl.Linux-x86_64.tar.zst
       IMAGE_BUILDER: openwrt-imagebuilder-mediatek-filogic.Linux-x86_64.tar.zst
       PROFILE: glinet_gl-mt3600be
+      SOURCE_RUN: "47286570429"
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - name: Install OpenWrt build prerequisites
+      - name: Install image build prerequisites
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y build-essential file gawk gettext libelf-dev \
-            libncurses-dev libssl-dev python3 rsync unzip zstd
-      - name: Fetch and verify snapshot tooling
+          sudo apt-get install -y build-essential file gawk gettext python3 rsync \
+            squashfs-tools unzip zstd
+      - name: Fetch and verify the ImageBuilder
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/lab/sdk" "$RUNNER_TEMP/lab/ib" "$GITHUB_WORKSPACE/lab-artifacts"
+          mkdir -p "$RUNNER_TEMP/lab/ib" "$GITHUB_WORKSPACE/lab-artifacts"
           cd "$RUNNER_TEMP/lab"
-          curl --fail --silent --show-error --location --retry 3 "$SNAPSHOT/$SDK" -o "$SDK"
           curl --fail --silent --show-error --location --retry 3 "$SNAPSHOT/$IMAGE_BUILDER" -o "$IMAGE_BUILDER"
           printf '%s  %s\n' \
-            1d9a3b371f5afce15c4d597a3b6cd7e9a78801d08d2ef1ae500d49ac6765bcc2 "$SDK" \
             da034ae089430268cd4d36c62a6634a9c5965309888ecde2ae93abc7acf48543 "$IMAGE_BUILDER" |
             sha256sum --check
-          tar --zstd -xf "$SDK" -C sdk --strip-components=1
           tar --zstd -xf "$IMAGE_BUILDER" -C ib --strip-components=1
-      - name: Recover the verified Wi-Fi package build
+      - name: Recover and verify the dependency APK set
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh run download 47282379570 --repo "$GITHUB_REPOSITORY" \
-            --name beryl7-mt76-lab --dir "$RUNNER_TEMP/lab/wifi-packages"
+          src="$RUNNER_TEMP/lab/source"
+          gh run download "$SOURCE_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name beryl7-mt76-lab --dir "$src"
+          cd "$src"
+          sha256sum --check SHA256SUMS
           for package in mt76-core mt76-connac mt7996e mt7990-firmware; do
-            cp "$RUNNER_TEMP"/lab/wifi-packages/kmod-"$package"-6.18.66.2026.11.27~10be1829-r1.apk lab-artifacts/
+            test -f kmod-"$package"-6.18.66.2026.11.27~10be1829-r1.apk
           done
-      - name: Build the snapshot's missing ubus ABI package
+          test -f libubus20261123-2026.11.23~faa929a7-r1.apk
+          cp -v ./*.apk "$GITHUB_WORKSPACE/lab-artifacts/"
+      - name: Build WED-on and WED-off lab images
         run: |
           set -euo pipefail
-          cd "$RUNNER_TEMP/lab/sdk"
-          printf 'src-link --root=package base %s\n' "$GITHUB_WORKSPACE" > feeds.conf
-          ./scripts/feeds update base
-          ./scripts/feeds install -p base libubus
-          printf '%s\n' CONFIG_PACKAGE_libubus=m >> .config
-          make defconfig
-          make -j4 V=s package/feeds/base/ubus/compile 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/ubus-build.log"
-          match=$(find bin -type f -name 'libubus20261123-*.apk' -print -quit)
-          test -n "$match"
-          cp "$match" "$GITHUB_WORKSPACE/lab-artifacts/"
-      - name: Assemble and verify the Beryl 7 lab image
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/lab/ib"
+          lab="$RUNNER_TEMP/lab"
+          cd "$lab/ib"
           cp "$GITHUB_WORKSPACE"/lab-artifacts/*.apk packages/
-          make image PROFILE="$PROFILE" EXTRA_IMAGE_NAME=mt76-parity 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/image-build.log"
-          manifest=$(find bin -type f -name "*$PROFILE*.manifest" -print -quit)
-          test -n "$manifest"
-          grep -E '^kmod-mt7996e.*10be1829' "$manifest"
-          grep -E '^kmod-mt7990-firmware.*10be1829' "$manifest"
-          find bin -type f \( -name "*$PROFILE*.bin" -o -name "*$PROFILE*.manifest" \) \
-            -exec cp -v '{}' "$GITHUB_WORKSPACE/lab-artifacts/" \;
-          cd "$GITHUB_WORKSPACE/lab-artifacts"
+          for variant in wed-on wed-off; do
+            files="$lab/files-$variant"
+            mkdir -p "$files/etc/modules.d"
+            if [ "$variant" = wed-on ]; then
+              printf '%s\n' 'mt7996e wed_enable=1' > "$files/etc/modules.d/mt7996e"
+            else
+              printf '%s\n' 'mt7996e' > "$files/etc/modules.d/mt7996e"
+            fi
+            make image PROFILE="$PROFILE" FILES="$files" EXTRA_IMAGE_NAME="mt76-$variant" \
+              BIN_DIR="$lab/bin-$variant" 2>&1 | tee "$GITHUB_WORKSPACE/lab-artifacts/image-build-$variant.log"
+          done
+      - name: Verify manifests and baked-in module options
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/lab"
+          out="$GITHUB_WORKSPACE/lab-artifacts"
+          for variant in wed-on wed-off; do
+            manifest=$(find "$lab/bin-$variant" -type f -name "*$PROFILE*.manifest" -print -quit)
+            image=$(find "$lab/bin-$variant" -type f -name "*$PROFILE*sysupgrade.bin" -print -quit)
+            test -n "$manifest"
+            test -n "$image"
+            grep -E '^kmod-mt7996e.*10be1829' "$manifest"
+            grep -E '^kmod-mt7990-firmware.*10be1829' "$manifest"
+            sort "$manifest" > "$lab/$variant.manifest.sorted"
+            work="$lab/extract-$variant"
+            mkdir -p "$work"
+            test "$(tar -xOf "$image" "sysupgrade-$PROFILE/CONTROL")" = "BOARD=$PROFILE"
+            tar -xOf "$image" "sysupgrade-$PROFILE/root" > "$work/root"
+            tar -xOf "$image" "sysupgrade-$PROFILE/kernel" > "$work/kernel"
+            unsquashfs -cat "$work/root" lib/modules/6.18.66/mt7996e.ko > "$work/mt7996e.ko"
+            line=$(unsquashfs -cat "$work/root" etc/modules.d/mt7996e)
+            echo "$variant: etc/modules.d/mt7996e = [$line]"
+            if [ "$variant" = wed-on ]; then
+              test "$line" = 'mt7996e wed_enable=1'
+            else
+              test "$line" = 'mt7996e'
+            fi
+            cp -v "$manifest" "$out/$PROFILE-$variant.manifest"
+            cp -v "$image" "$out/$PROFILE-$variant-sysupgrade.bin"
+          done
+          diff -u "$lab/wed-on.manifest.sorted" "$lab/wed-off.manifest.sorted"
+          cmp "$lab/extract-wed-on/kernel" "$lab/extract-wed-off/kernel"
+          cmp "$lab/extract-wed-on/mt7996e.ko" "$lab/extract-wed-off/mt7996e.ko"
+          cd "$out"
           sha256sum -- *.apk *.bin *.manifest > SHA256SUMS
+          cat SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: beryl7-mt76-lab
+          name: beryl7-wed-ab-lab
           path: lab-artifacts/
           retention-days: 7
